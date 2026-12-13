@@ -19,6 +19,9 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.LauncherActivityInfo;
 import android.content.pm.LauncherApps;
+import android.content.pm.ShortcutInfo;
+import android.graphics.BitmapFactory;
+import android.graphics.drawable.BitmapDrawable;
 import android.content.pm.PackageManager;
 import android.os.Handler;
 import android.os.Looper;
@@ -60,12 +63,15 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.lang.ref.WeakReference;
 import java.text.Collator;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -85,7 +91,10 @@ public class MainActivity extends Activity {
         Drawable icon;
         UserHandle user;
         boolean work;
+        String scPkg, scId;      // 網頁／App 捷徑（Chrome「加到主畫面」等）
     }
+
+    static WeakReference<MainActivity> live = new WeakReference<>(null);
 
     interface Pick { void picked(App a); }
 
@@ -147,6 +156,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        live = new WeakReference<>(this);
         Window w = getWindow();
         w.setStatusBarColor(Color.TRANSPARENT);
         w.setNavigationBarColor(Color.TRANSPARENT);
@@ -281,6 +291,131 @@ public class MainActivity extends Activity {
         for (Object o : homeItems) h.put(o);
         sp.edit().putString("home", h.toString())
                 .putString("left", l.toString()).apply();
+        gcShortcuts();
+    }
+
+    // ───────────────────────── 網頁捷徑（釘選捷徑） ─────────────────────────
+
+    static JSONArray scRecords(SharedPreferences sp) {
+        try { return new JSONArray(sp.getString("shortcuts", "[]")); } catch (JSONException e) { return new JSONArray(); }
+    }
+
+    /** 讀出所有已加到桌面的捷徑，做成 App 物件（圖示用加入時存下的圖檔） */
+    ArrayList<App> loadShortcutApps() {
+        ArrayList<App> out = new ArrayList<>();
+        JSONArray recs = scRecords(sp);
+        for (int i = 0; i < recs.length(); i++) {
+            JSONObject r = recs.optJSONObject(i);
+            if (r == null) continue;
+            UserHandle u = um.getUserForSerialNumber(r.optLong("serial"));
+            if (u == null) continue;
+            App a = new App();
+            a.key = r.optString("key");
+            a.label = r.optString("label");
+            a.scPkg = r.optString("pkg");
+            a.scId = r.optString("id");
+            a.user = u;
+            a.work = !u.equals(Process.myUserHandle());
+            a.cn = new ComponentName(a.scPkg, a.scPkg);
+            try {
+                android.graphics.Bitmap bmp = BitmapFactory.decodeFile(
+                        new File(getFilesDir(), r.optString("icon")).getAbsolutePath());
+                if (bmp != null) a.icon = new BitmapDrawable(getResources(), bmp);
+            } catch (Exception ignored) { }
+            if (a.icon == null) {
+                try { a.icon = getPackageManager().getApplicationIcon(a.scPkg); }
+                catch (Exception e) { a.icon = getDrawable(android.R.drawable.sym_def_app_icon); }
+            }
+            out.add(a);
+        }
+        return out;
+    }
+
+    /** 由 AddShortcutActivity 呼叫：Chrome 等 App 要求把捷徑加到桌面 */
+    static void addPinnedShortcut(Context c, ShortcutInfo si) {
+        LauncherApps la = (LauncherApps) c.getSystemService(Context.LAUNCHER_APPS_SERVICE);
+        UserManager um = (UserManager) c.getSystemService(Context.USER_SERVICE);
+        SharedPreferences sp = c.getSharedPreferences("launcher", MODE_PRIVATE);
+        long serial = um.getSerialNumberForUser(si.getUserHandle());
+        String key = "sc:" + si.getPackage() + "/" + si.getId() + "#" + serial;
+        CharSequence lb = si.getShortLabel();
+        if (lb == null || lb.length() == 0) lb = si.getLongLabel();
+        String label = lb == null ? "捷徑" : lb.toString();
+
+        String file = "sc_" + Integer.toHexString(key.hashCode()) + ".png";
+        try {
+            Drawable d = la.getShortcutBadgedIconDrawable(si, c.getResources().getDisplayMetrics().densityDpi);
+            if (d != null) {
+                int w = d.getIntrinsicWidth() > 0 ? d.getIntrinsicWidth() : 192;
+                int h = d.getIntrinsicHeight() > 0 ? d.getIntrinsicHeight() : 192;
+                android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888);
+                android.graphics.Canvas cv = new android.graphics.Canvas(bmp);
+                d.setBounds(0, 0, w, h);
+                d.draw(cv);
+                try (java.io.FileOutputStream fo = new java.io.FileOutputStream(new File(c.getFilesDir(), file))) {
+                    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, fo);
+                }
+            }
+        } catch (Exception ignored) { }
+
+        JSONArray recs = scRecords(sp), out = new JSONArray();
+        for (int i = 0; i < recs.length(); i++) {
+            JSONObject r = recs.optJSONObject(i);
+            if (r != null && !key.equals(r.optString("key"))) out.put(r);
+        }
+        out.put(obj("key", key, "pkg", si.getPackage(), "id", si.getId(), "serial", serial, "label", label, "icon", file));
+        sp.edit().putString("shortcuts", out.toString()).commit();
+
+        MainActivity m = live.get();
+        if (m != null && !m.isDestroyed()) {
+            if (!m.homeItems.contains(key)) m.homeItems.add(key);
+            m.saveState();
+            m.reloadApps();
+        } else {
+            try {
+                JSONArray h = new JSONArray(sp.getString("home", "[]"));
+                boolean has = false;
+                for (int i = 0; i < h.length(); i++) if (key.equals(h.opt(i))) has = true;
+                if (!has) h.put(key);
+                sp.edit().putString("home", h.toString()).commit();
+            } catch (JSONException ignored) { }
+        }
+    }
+
+    /** 捷徑從主畫面、資料夾、左滑頁都移除後：取消釘選並刪掉圖檔 */
+    void gcShortcuts() {
+        JSONArray recs = scRecords(sp);
+        if (recs.length() == 0) return;
+        HashSet<String> used = new HashSet<>();
+        for (Object o : homeItems) {
+            if (o instanceof String) used.add((String) o);
+            else if (o instanceof JSONObject) used.addAll(appsOf((JSONObject) o));
+        }
+        for (JSONObject li : leftItems) used.addAll(appsOf(li));
+        JSONArray keep = new JSONArray();
+        ArrayList<JSONObject> gone = new ArrayList<>();
+        for (int i = 0; i < recs.length(); i++) {
+            JSONObject r = recs.optJSONObject(i);
+            if (r == null) continue;
+            if (used.contains(r.optString("key"))) keep.put(r); else gone.add(r);
+        }
+        if (gone.isEmpty()) return;
+        sp.edit().putString("shortcuts", keep.toString()).apply();
+        for (JSONObject r : gone) {
+            new File(getFilesDir(), r.optString("icon")).delete();
+            appMap.remove(r.optString("key"));
+            String pkg = r.optString("pkg");
+            long serial = r.optLong("serial");
+            ArrayList<String> ids = new ArrayList<>();
+            for (int i = 0; i < keep.length(); i++) {
+                JSONObject k = keep.optJSONObject(i);
+                if (k != null && pkg.equals(k.optString("pkg")) && serial == k.optLong("serial")) ids.add(k.optString("id"));
+            }
+            try {
+                UserHandle u = um.getUserForSerialNumber(serial);
+                if (u != null) la.pinShortcuts(pkg, ids, u);
+            } catch (Exception ignored) { }
+        }
     }
 
     static JSONObject obj(Object... kv) {
@@ -335,6 +470,7 @@ public class MainActivity extends Activity {
             }
             final Collator col = Collator.getInstance(Locale.TAIWAN);
             Collections.sort(list, (x, y) -> col.compare(x.label, y.label));
+            final ArrayList<App> scList = loadShortcutApps();
             final UserHandle fwu = wu;
             final boolean fwq = wq;
             runOnUiThread(() -> {
@@ -346,6 +482,7 @@ public class MainActivity extends Activity {
                 apps = list;
                 appMap.clear();
                 for (App a : list) appMap.put(a.key, a);
+                for (App a : scList) appMap.put(a.key, a);
                 drawerAdapter.filter(drawerSearch.getText().toString());
                 refreshHome();
                 refreshLeft();
@@ -361,7 +498,8 @@ public class MainActivity extends Activity {
             return;
         }
         try {
-            la.startMainActivity(a.cn, a.user, null, null);
+            if (a.scId != null) la.startShortcut(a.scPkg, a.scId, null, null, a.user);
+            else la.startMainActivity(a.cn, a.user, null, null);
             if (folderPanel != null && folderPanel.getVisibility() == View.VISIBLE) closeFolderPanel();
         } catch (Exception e) {
             toast("無法開啟 " + a.label);
