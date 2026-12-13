@@ -1,9 +1,22 @@
+// Maven Central 偶爾會擋 GitHub 的編譯機器（429 Too Many Requests），
+// 先用 Google 官方的 Maven Central 鏡像，失敗才回原站。
+def centralMirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+
 pluginManagement {
-    repositories { google(); mavenCentral(); gradlePluginPortal() }
+    repositories {
+        google()
+        maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+        mavenCentral()
+        gradlePluginPortal()
+    }
 }
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-    repositories { google(); mavenCentral() }
+    repositories {
+        google()
+        maven { url centralMirror }
+        mavenCentral()
+    }
 }
 rootProject.name = "MyLauncher"
 include ':app'
